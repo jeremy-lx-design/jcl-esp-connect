@@ -9,6 +9,7 @@
 #include "jcl_json.h"
 #include "jcl_rpc.h"
 #include "jcl_settings.h"
+#include "jcl_status.h"
 #include "mqtt_client.h"
 #include "jcl_no_heap.h"
 
@@ -19,7 +20,6 @@ static const char *TAG = "mqtt";
 
 static const jcl_mqtt_session_cfg_t *s_cfg;
 static esp_mqtt_client_handle_t s_client;
-static volatile bool            s_connected;
 static char                     s_base[TOPIC_MAX - 16];      /* <prefix>/<system>/node/<id>/ */
 static char                     s_topic_status[TOPIC_MAX];
 static char                     s_topic_cmd[TOPIC_MAX];      /* in:  signed RPC requests */
@@ -90,7 +90,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     switch ((esp_mqtt_event_id_t)id) {
     case MQTT_EVENT_CONNECTED:
         ESP_LOGI(TAG, "connected");
-        s_connected = true;
+        jcl_status_set(JCL_ST_SERVER);
         esp_mqtt_client_subscribe(ev->client, s_topic_cmd, 0);
         esp_mqtt_client_subscribe(ev->client, s_topic_ota_data, 0);
         if (s_cfg->on_connect) s_cfg->on_connect();
@@ -99,10 +99,10 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         jcl_ota_on_healthy(); /* a freshly updated image has proven itself */
         break;
     case MQTT_EVENT_DISCONNECTED:
-        if (s_connected) {
+        if (jcl_status_has(JCL_ST_SERVER)) {
             ESP_LOGW(TAG, "disconnected");
         }
-        s_connected = false;
+        jcl_status_clear(JCL_ST_SERVER);
         if (s_cfg->on_disconnect) s_cfg->on_disconnect();
         break;
     case MQTT_EVENT_DATA:
@@ -125,7 +125,7 @@ static void on_settings(const uint32_t *changed, jcl_set_src_t src, void *ctx)
 
 void jcl_mqtt_session_tick(void)
 {
-    if (!s_client || !s_connected || !s_settings_dirty) {
+    if (!s_client || !jcl_status_has(JCL_ST_SERVER) || !s_settings_dirty) {
         return;
     }
     s_settings_dirty = false;
@@ -189,12 +189,12 @@ void jcl_mqtt_session_init(const jcl_mqtt_session_cfg_t *cfg)
 
 bool jcl_mqtt_session_connected(void)
 {
-    return s_connected;
+    return jcl_status_has(JCL_ST_SERVER);
 }
 
 bool jcl_mqtt_session_publish(const char *leaf, const char *data, size_t len, bool retain)
 {
-    if (!s_client || !s_connected) {
+    if (!s_client || !jcl_status_has(JCL_ST_SERVER)) {
         return false;
     }
     char topic[TOPIC_MAX];
@@ -204,26 +204,26 @@ bool jcl_mqtt_session_publish(const char *leaf, const char *data, size_t len, bo
 
 void jcl_mqtt_session_publish_status(void)
 {
-    if (s_client && s_connected) {
+    if (s_client && jcl_status_has(JCL_ST_SERVER)) {
         publish_status(s_client);
     }
 }
 
 void jcl_mqtt_session_send_rpc(const char *json, size_t len)
 {
-    if (s_client && s_connected) {
+    if (s_client && jcl_status_has(JCL_ST_SERVER)) {
         esp_mqtt_client_publish(s_client, s_topic_rsp, json, (int)len, 0, 0);
     }
 }
 
 static bool ota_ready(void)
 {
-    return s_connected;
+    return jcl_status_has(JCL_ST_SERVER);
 }
 
 static void ota_progress(const char *state, int pct, const char *msg)
 {
-    if (!s_client || !s_connected) {
+    if (!s_client || !jcl_status_has(JCL_ST_SERVER)) {
         return;
     }
     jw_t w;
@@ -240,7 +240,7 @@ static void ota_progress(const char *state, int pct, const char *msg)
 
 static void ota_request(size_t off, size_t len)
 {
-    if (!s_client || !s_connected) {
+    if (!s_client || !jcl_status_has(JCL_ST_SERVER)) {
         return;
     }
     jw_t w;

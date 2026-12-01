@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "jcl_status.h"
 #include "jcl_no_heap.h"
 
 static const char *TAG = "netguard";
@@ -36,6 +37,7 @@ void jcl_netguard_start(const jcl_netguard_cfg_t *cfg)
     const esp_timer_create_args_t ta = { .callback = revert, .name = "netguard" };
     if (esp_timer_create(&ta, &s_timer) != ESP_OK) return;
     s_trial = true;
+    jcl_status_set(JCL_ST_NET_TRIAL);
     s_deadline_us = esp_timer_get_time() + (int64_t)JCL_NETGUARD_TRIAL_S * 1000000;
     esp_timer_start_once(s_timer, (uint64_t)JCL_NETGUARD_TRIAL_S * 1000000);
     ESP_LOGI(TAG, "trying new network settings (\"%s\"), %d s to reach the server", cfg->describe(s_cur),
@@ -49,6 +51,7 @@ void jcl_netguard_on_online(void)
     if (s_trial) {
         esp_timer_stop(s_timer);
         s_trial = false;
+        jcl_status_clear(JCL_ST_NET_TRIAL);
         ESP_LOGI(TAG, "new network settings work");
     }
     s_cfg->get(s_cur);

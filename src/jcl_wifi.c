@@ -13,6 +13,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "jcl_rpc.h"
+#include "jcl_status.h"
 #include "jcl_no_heap.h"
 
 static const char *TAG = "net";
@@ -25,7 +26,6 @@ static esp_netif_t        *s_netif;
 static esp_timer_handle_t  s_reconnect_timer;
 static SemaphoreHandle_t   s_lock;
 static StaticSemaphore_t   s_lock_buf;
-static volatile bool       s_connected;
 static volatile bool       s_hold;     /* suppress auto-reconnect during a scan */
 static uint32_t            s_backoff_ms = BACKOFF_MIN_MS;
 static wifi_ap_record_t    s_scan_recs[SCAN_MAX];
@@ -61,8 +61,8 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         connect_now();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *d = data;
-        bool was = s_connected;
-        s_connected = false;
+        bool was = jcl_status_has(JCL_ST_WIFI);
+        jcl_status_clear(JCL_ST_WIFI);
         if (was) {
             ESP_LOGW(TAG, "disconnected, reason %d", d->reason);
         } else {
@@ -78,7 +78,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = data;
         ESP_LOGI(TAG, "got ip " IPSTR, IP2STR(&e->ip_info.ip));
-        s_connected = true;
+        jcl_status_set(JCL_ST_WIFI);
         s_backoff_ms = BACKOFF_MIN_MS;
         changed();
     }
@@ -95,6 +95,11 @@ static void set_hostname(void)
     }
     host[j] = '\0';
     esp_netif_set_hostname(s_netif, host);
+}
+
+static void time_synced(struct timeval *tv)
+{
+    jcl_status_set(JCL_ST_TIME);
 }
 
 void jcl_wifi_init(const jcl_wifi_cfg_t *wcfg)
@@ -140,19 +145,20 @@ void jcl_wifi_init(const jcl_wifi_cfg_t *wcfg)
 
     if (c->ntp[0]) {
         esp_sntp_config_t sc = ESP_NETIF_SNTP_DEFAULT_CONFIG(c->ntp);
+        sc.sync_cb = time_synced;
         esp_netif_sntp_init(&sc);
     }
 }
 
 bool jcl_wifi_connected(void)
 {
-    return s_connected;
+    return jcl_status_has(JCL_ST_WIFI);
 }
 
 int8_t jcl_wifi_rssi(void)
 {
     wifi_ap_record_t ap;
-    if (s_connected && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+    if (jcl_status_has(JCL_ST_WIFI) && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         return ap.rssi;
     }
     return 0;
@@ -161,7 +167,7 @@ int8_t jcl_wifi_rssi(void)
 void jcl_wifi_ip(char *buf, int cap)
 {
     esp_netif_ip_info_t ip;
-    if (s_connected && esp_netif_get_ip_info(s_netif, &ip) == ESP_OK) {
+    if (jcl_status_has(JCL_ST_WIFI) && esp_netif_get_ip_info(s_netif, &ip) == ESP_OK) {
         snprintf(buf, cap, IPSTR, IP2STR(&ip.ip));
     } else {
         buf[0] = '\0';
@@ -174,7 +180,7 @@ int jcl_wifi_scan(jcl_wifi_ap_t *out, int max)
 
     /* A scan can't run while the station is trying to connect. */
     bool interrupted = false;
-    if (!s_connected && have_ssid()) {
+    if (!jcl_status_has(JCL_ST_WIFI) && have_ssid()) {
         s_hold = true;
         esp_timer_stop(s_reconnect_timer);
         esp_wifi_disconnect();
