@@ -2,7 +2,7 @@
 
 Connectivity for managed devices: Wi-Fi, an MQTT session, network rollback.
 
-Wi-Fi station with reconnect backoff, SNTP and scanning (also as the `wifi.scan` RPC). An MQTT session with a topic layout per device (retained status with last will, retained settings snapshot, RPC requests and responses for jcl-devrpc, OTA chunks for jcl-ota). A network guard that restores the last working network settings if new ones don't reach the server within 2 minutes, so a bad push can't strand a fleet.
+Wi-Fi station with reconnect backoff, SNTP and scanning (also as the `wifi.scan` RPC). An MQTT session with a topic layout per device (retained status with last will, retained settings snapshot, RPC requests and responses for jcl-devrpc, OTA chunks for jcl-ota). A network guard that restores the last working network settings if new ones don't reach the server within 2 minutes, so a bad push can't strand a fleet. Peers: the other devices of the same system, listed from their retained statuses only while someone looks, and signed RPC calls to them one at a time through one shared buffer (so any device can configure the others).
 
 Part of the jcl libraries (category: ESP firmware). Used by [ble-tracking](https://github.com/jeremy-lx-design/ble-tracking).
 
@@ -11,6 +11,7 @@ Part of the jcl libraries (category: ESP firmware). Used by [ble-tracking](https
 - `jcl_wifi.h`
 - `jcl_mqtt_session.h`
 - `jcl_netguard.h`
+- `jcl_peers.h`
 
 ## Dependencies
 

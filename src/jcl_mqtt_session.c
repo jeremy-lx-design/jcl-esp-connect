@@ -11,6 +11,7 @@
 #include "jcl_settings.h"
 #include "jcl_status.h"
 #include "mqtt_client.h"
+#include "session_priv.h"
 #include "jcl_no_heap.h"
 
 static const char *TAG = "mqtt";
@@ -21,6 +22,7 @@ static const char *TAG = "mqtt";
 static const jcl_mqtt_session_cfg_t *s_cfg;
 static esp_mqtt_client_handle_t      s_client;
 static char                          s_base[TOPIC_MAX - 16];      /* <prefix>/<system>/node/<id>/ */
+static char                          s_root[TOPIC_MAX - 32];      /* <prefix>/<system>/node/ */
 static char                          s_topic_status[TOPIC_MAX];
 static char                          s_topic_cmd[TOPIC_MAX];      /* in:  signed RPC requests */
 static char                          s_topic_rsp[TOPIC_MAX];      /* out: RPC responses */
@@ -66,6 +68,7 @@ static void on_data(esp_mqtt_event_handle_t ev) {
     /* Large messages arrive in fragments; only the first carries the topic. */
     if (ev->current_data_offset == 0) {
         s_in = topic_is(ev, s_topic_cmd) ? IN_CMD : topic_is(ev, s_topic_ota_data) ? IN_OTA : IN_NONE;
+        if (s_in == IN_NONE && peers_on_data(ev)) return;
     }
     size_t off = (size_t)ev->current_data_offset, len = (size_t)ev->data_len, total = (size_t)ev->total_data_len;
     if (s_in == IN_OTA) {
@@ -89,6 +92,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
         jcl_status_set(JCL_ST_SERVER);
         esp_mqtt_client_subscribe(ev->client, s_topic_cmd, 0);
         esp_mqtt_client_subscribe(ev->client, s_topic_ota_data, 0);
+        peers_on_connect(ev->client);
         if (s_cfg->on_connect) s_cfg->on_connect();
         publish_status(ev->client);
         s_settings_dirty = true;
@@ -114,6 +118,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
 static void on_settings(const uint32_t *changed, jcl_set_src_t src, void *ctx) { s_settings_dirty = true; }
 
 void        jcl_mqtt_session_tick(void) {
+    peers_tick();
     if (!s_client || !jcl_status_has(JCL_ST_SERVER) || !s_settings_dirty) {
         return;
     }
@@ -132,13 +137,15 @@ void jcl_mqtt_session_init(const jcl_mqtt_session_cfg_t *cfg) {
     s_cfg = cfg;
     jcl_settings_subscribe(on_settings, NULL);
     s_status_lock = xSemaphoreCreateMutexStatic(&s_status_lock_buf);
+    peers_init();
 
     if (!cfg->uri[0]) {
         ESP_LOGI(TAG, "no broker configured");
         return;
     }
     const char *sys = cfg->system[0] ? cfg->system : "unadopted";
-    snprintf(s_base, sizeof(s_base), "%s/%s/node/%s/", cfg->prefix, sys, cfg->id);
+    snprintf(s_root, sizeof(s_root), "%s/%s/node/", cfg->prefix, sys);
+    snprintf(s_base, sizeof(s_base), "%s%s/", s_root, cfg->id);
 #define TOPIC(buf, leaf) snprintf(buf, sizeof(buf), "%s" leaf, s_base)
     TOPIC(s_topic_status, "status");
     TOPIC(s_topic_cmd, "cmd");
@@ -176,9 +183,14 @@ void jcl_mqtt_session_init(const jcl_mqtt_session_cfg_t *cfg) {
     esp_mqtt_client_start(s_client);
 }
 
-bool jcl_mqtt_session_connected(void) { return jcl_status_has(JCL_ST_SERVER); }
+bool                     jcl_mqtt_session_connected(void) { return jcl_status_has(JCL_ST_SERVER); }
 
-bool jcl_mqtt_session_publish(const char *leaf, const char *data, size_t len, bool retain) {
+esp_mqtt_client_handle_t session_client(void) { return s_client; }
+bool                     session_connected(void) { return s_client && jcl_status_has(JCL_ST_SERVER); }
+const char              *session_root(void) { return s_root; }
+const char              *session_self(void) { return s_cfg->id; }
+
+bool                     jcl_mqtt_session_publish(const char *leaf, const char *data, size_t len, bool retain) {
     if (!s_client || !jcl_status_has(JCL_ST_SERVER)) {
         return false;
     }
