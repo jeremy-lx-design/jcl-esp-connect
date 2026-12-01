@@ -21,10 +21,10 @@ extern "C" {
 
 typedef struct {
     size_t size;
-    void (*get)(void *blob);                 /* current network settings */
-    bool (*load_good)(void *blob);           /* last ones that worked; false if none */
+    void (*get)(void *blob);                   /* current network settings */
+    bool (*load_good)(void *blob);             /* last ones that worked; false if none */
     void (*save_good)(const void *blob);
-    void (*restore)(const void *blob);       /* put back into the config and persist */
+    void (*restore)(const void *blob);         /* put back into the config and persist */
     const char *(*describe)(const void *blob); /* for logs (e.g. the SSID) */
 } jcl_netguard_cfg_t;
 
@@ -35,7 +35,7 @@ void jcl_netguard_start(const jcl_netguard_cfg_t *cfg);
 void jcl_netguard_on_online(void);
 
 /* Seconds left before reverting, 0 if not on trial. */
-int jcl_netguard_trial_left_s(void);
+int  jcl_netguard_trial_left_s(void);
 
 #ifdef __cplusplus
 }

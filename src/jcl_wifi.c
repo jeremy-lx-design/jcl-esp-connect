@@ -22,27 +22,22 @@ static const char *TAG = "net";
 #define BACKOFF_MAX_MS 60000
 #define SCAN_MAX       20
 
-static esp_netif_t        *s_netif;
-static esp_timer_handle_t  s_reconnect_timer;
-static SemaphoreHandle_t   s_lock;
-static StaticSemaphore_t   s_lock_buf;
-static volatile bool       s_hold;     /* suppress auto-reconnect during a scan */
-static uint32_t            s_backoff_ms = BACKOFF_MIN_MS;
-static wifi_ap_record_t    s_scan_recs[SCAN_MAX];
+static esp_netif_t          *s_netif;
+static esp_timer_handle_t    s_reconnect_timer;
+static SemaphoreHandle_t     s_lock;
+static StaticSemaphore_t     s_lock_buf;
+static volatile bool         s_hold; /* suppress auto-reconnect during a scan */
+static uint32_t              s_backoff_ms = BACKOFF_MIN_MS;
+static wifi_ap_record_t      s_scan_recs[SCAN_MAX];
 static const jcl_wifi_cfg_t *s_cfg;
 
-static bool have_ssid(void)
-{
-    return s_cfg->ssid[0] != '\0';
-}
+static bool                  have_ssid(void) { return s_cfg->ssid[0] != '\0'; }
 
-static void changed(void)
-{
+static void                  changed(void) {
     if (s_cfg->on_change) s_cfg->on_change();
 }
 
-static void connect_now(void)
-{
+static void connect_now(void) {
     if (!have_ssid() || s_hold) {
         return;
     }
@@ -50,24 +45,19 @@ static void connect_now(void)
     esp_wifi_connect();
 }
 
-static void reconnect_cb(void *arg)
-{
-    connect_now();
-}
+static void reconnect_cb(void *arg) { connect_now(); }
 
-static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
-{
+static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         connect_now();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        wifi_event_sta_disconnected_t *d = data;
-        bool was = jcl_status_has(JCL_ST_WIFI);
+        wifi_event_sta_disconnected_t *d   = data;
+        bool                           was = jcl_status_has(JCL_ST_WIFI);
         jcl_status_clear(JCL_ST_WIFI);
         if (was) {
             ESP_LOGW(TAG, "disconnected, reason %d", d->reason);
         } else {
-            ESP_LOGW(TAG, "connect failed, reason %d, retry in %lu ms", d->reason,
-                     (unsigned long)s_backoff_ms);
+            ESP_LOGW(TAG, "connect failed, reason %d, retry in %lu ms", d->reason, (unsigned long)s_backoff_ms);
         }
         changed();
         if (!s_hold && have_ssid()) {
@@ -84,33 +74,28 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     }
 }
 
-static void set_hostname(void)
-{
-    char host[32];
+static void set_hostname(void) {
+    char        host[32];
     const char *n = s_cfg->hostname;
-    size_t j = 0;
+    size_t      j = 0;
     for (size_t i = 0; n[i] && j < sizeof(host) - 1; i++) {
-        char c = n[i];
+        char c    = n[i];
         host[j++] = (isalnum((unsigned char)c) || c == '-') ? c : '-';
     }
     host[j] = '\0';
     esp_netif_set_hostname(s_netif, host);
 }
 
-static void time_synced(struct timeval *tv)
-{
-    jcl_status_set(JCL_ST_TIME);
-}
+static void time_synced(struct timeval *tv) { jcl_status_set(JCL_ST_TIME); }
 
-void jcl_wifi_init(const jcl_wifi_cfg_t *wcfg)
-{
-    s_cfg = wcfg;
+void        jcl_wifi_init(const jcl_wifi_cfg_t *wcfg) {
+    s_cfg  = wcfg;
     s_lock = xSemaphoreCreateMutexStatic(&s_lock_buf);
 
     /* Everything below allocates inside ESP-IDF, once, at boot. */
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    s_netif = esp_netif_create_default_wifi_sta();
+    s_netif                = esp_netif_create_default_wifi_sta();
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
@@ -118,18 +103,18 @@ void jcl_wifi_init(const jcl_wifi_cfg_t *wcfg)
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_event, NULL));
 
-    esp_timer_create_args_t ta = { .callback = reconnect_cb, .name = "wifi_reconnect" };
+    esp_timer_create_args_t ta = {.callback = reconnect_cb, .name = "wifi_reconnect"};
     ESP_ERROR_CHECK(esp_timer_create(&ta, &s_reconnect_timer));
 
     const jcl_wifi_cfg_t *c = wcfg;
     if (have_ssid()) {
-        wifi_config_t wc = { 0 };
+        wifi_config_t wc = {0};
         strncpy((char *)wc.sta.ssid, c->ssid, sizeof(wc.sta.ssid));
         strncpy((char *)wc.sta.password, c->pass, sizeof(wc.sta.password));
         wc.sta.threshold.authmode = c->pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
-        wc.sta.pmf_cfg.capable = true;
-        wc.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
-        wc.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+        wc.sta.pmf_cfg.capable    = true;
+        wc.sta.scan_method        = WIFI_ALL_CHANNEL_SCAN;
+        wc.sta.sort_method        = WIFI_CONNECT_AP_BY_SIGNAL;
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
     } else {
@@ -145,18 +130,14 @@ void jcl_wifi_init(const jcl_wifi_cfg_t *wcfg)
 
     if (c->ntp[0]) {
         esp_sntp_config_t sc = ESP_NETIF_SNTP_DEFAULT_CONFIG(c->ntp);
-        sc.sync_cb = time_synced;
+        sc.sync_cb           = time_synced;
         esp_netif_sntp_init(&sc);
     }
 }
 
-bool jcl_wifi_connected(void)
-{
-    return jcl_status_has(JCL_ST_WIFI);
-}
+bool   jcl_wifi_connected(void) { return jcl_status_has(JCL_ST_WIFI); }
 
-int8_t jcl_wifi_rssi(void)
-{
+int8_t jcl_wifi_rssi(void) {
     wifi_ap_record_t ap;
     if (jcl_status_has(JCL_ST_WIFI) && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         return ap.rssi;
@@ -164,8 +145,7 @@ int8_t jcl_wifi_rssi(void)
     return 0;
 }
 
-void jcl_wifi_ip(char *buf, int cap)
-{
+void jcl_wifi_ip(char *buf, int cap) {
     esp_netif_ip_info_t ip;
     if (jcl_status_has(JCL_ST_WIFI) && esp_netif_get_ip_info(s_netif, &ip) == ESP_OK) {
         snprintf(buf, cap, IPSTR, IP2STR(&ip.ip));
@@ -174,8 +154,7 @@ void jcl_wifi_ip(char *buf, int cap)
     }
 }
 
-int jcl_wifi_scan(jcl_wifi_ap_t *out, int max)
-{
+int jcl_wifi_scan(jcl_wifi_ap_t *out, int max) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
 
     /* A scan can't run while the station is trying to connect. */
@@ -187,9 +166,9 @@ int jcl_wifi_scan(jcl_wifi_ap_t *out, int max)
         interrupted = true;
     }
 
-    wifi_scan_config_t sc = { .show_hidden = false };
-    int n = 0;
-    esp_err_t err = esp_wifi_scan_start(&sc, true);
+    wifi_scan_config_t sc  = {.show_hidden = false};
+    int                n   = 0;
+    esp_err_t          err = esp_wifi_scan_start(&sc, true);
     if (err == ESP_OK) {
         /* Copies up to SCAN_MAX records and frees the driver's list. */
         uint16_t count = SCAN_MAX;
@@ -212,9 +191,9 @@ int jcl_wifi_scan(jcl_wifi_ap_t *out, int max)
             }
             strncpy(out[n].ssid, ssid, sizeof(out[n].ssid) - 1);
             out[n].ssid[sizeof(out[n].ssid) - 1] = '\0';
-            out[n].rssi = s_scan_recs[i].rssi;
-            out[n].channel = s_scan_recs[i].primary;
-            out[n].auth = s_scan_recs[i].authmode;
+            out[n].rssi                          = s_scan_recs[i].rssi;
+            out[n].channel                       = s_scan_recs[i].primary;
+            out[n].auth                          = s_scan_recs[i].authmode;
             n++;
         }
     } else {
@@ -230,10 +209,9 @@ int jcl_wifi_scan(jcl_wifi_ap_t *out, int max)
     return n;
 }
 
-static bool m_wifi_scan(jcl_rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w)
-{
+static bool m_wifi_scan(jcl_rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w) {
     static jcl_wifi_ap_t aps[16]; /* RPC task only */
-    int n = jcl_wifi_scan(aps, 16);
+    int                  n = jcl_wifi_scan(aps, 16);
     if (n < 0) {
         JCL_RPC_FAIL(ctx, JCL_RPC_ERR_INTERNAL, "scan failed");
     }
@@ -243,7 +221,7 @@ static bool m_wifi_scan(jcl_rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w)
         jw_obj(w);
         jw_kstr(w, "ssid", aps[i].ssid);
         jw_kint(w, "rssi", aps[i].rssi);
-        jw_kint(w, "ch",   aps[i].channel);
+        jw_kint(w, "ch", aps[i].channel);
         jw_kint(w, "auth", aps[i].auth);
         jw_obj_end(w);
     }
@@ -252,10 +230,7 @@ static bool m_wifi_scan(jcl_rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w)
 }
 
 static const jcl_rpc_method_t k_methods[] = {
-    { "wifi.scan", true, m_wifi_scan },
+    {"wifi.scan", true, m_wifi_scan},
 };
 
-void jcl_wifi_register_rpc(void)
-{
-    jcl_rpc_register(k_methods, 1);
-}
+void jcl_wifi_register_rpc(void) { jcl_rpc_register(k_methods, 1); }
