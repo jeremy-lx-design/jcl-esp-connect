@@ -21,64 +21,81 @@ static const char *TAG = "mqtt";
 
 static const jcl_mqtt_session_cfg_t *s_cfg;
 static esp_mqtt_client_handle_t      s_client;
-static char                          s_base[TOPIC_MAX - 16];      /* <prefix>/<system>/node/<id>/ */
-static char                          s_root[TOPIC_MAX - 32];      /* <prefix>/<system>/node/ */
-static char                          s_topic_status[TOPIC_MAX];
-static char                          s_topic_cmd[TOPIC_MAX];      /* in:  signed RPC requests */
-static char                          s_topic_rsp[TOPIC_MAX];      /* out: RPC responses */
-static char                          s_topic_ota[TOPIC_MAX];      /* out: update progress */
-static char                          s_topic_ota_req[TOPIC_MAX];  /* out: chunk requests */
-static char                          s_topic_ota_data[TOPIC_MAX]; /* in:  chunks */
-static char                          s_topic_settings[TOPIC_MAX]; /* out: retained settings */
+static char                          s_base[TOPIC_MAX - 16]; /* <prefix>/<system>/node/<id>/ */
+static size_t                        s_root_len, s_base_len; /* up to node/, and the whole prefix */
 static volatile bool                 s_settings_dirty = true;
-static char                          s_settings_buf[1280];        /* tick caller only */
+static char                          s_settings_buf[1280];   /* tick caller only */
 
 /* Status is built from two tasks (MQTT connect event, periodic publisher). */
 static SemaphoreHandle_t             s_status_lock;
 static StaticSemaphore_t             s_status_lock_buf;
 static char                          s_status[STATUS_MAX];
 
-/* Incoming command assembly (MQTT task only). */
-static char                          s_cmd[JCL_RPC_MAX_REQ + 1];
+/* Inbound buffer. esp-mqtt only splits messages larger than it, so commands
+ * and OTA chunks arrive in one piece. */
+#define IN_BUF_SIZE (4 + JCL_OTA_CHUNK + 256)
+_Static_assert(JCL_RPC_MAX_REQ + TOPIC_MAX + 8 <= IN_BUF_SIZE, "commands must arrive whole");
+
+/* What the current message's fragments are (MQTT task only). */
 static enum { IN_NONE, IN_CMD, IN_OTA } s_in;
 
-/* OTA progress / chunk requests (OTA task only). */
+/* OTA progress and chunk requests (OTA task only, one at a time). */
 static char        s_ota_buf[192];
-static char        s_req_buf[64];
 
 static const char *LWT = "{\"online\":false}";
 
-static void        publish_status(esp_mqtt_client_handle_t client) {
-    xSemaphoreTake(s_status_lock, portMAX_DELAY);
+/* <prefix>/<system>/node/<id>/<leaf> into t (TOPIC_MAX bytes). */
+static const char *topic(char *t, const char *leaf) {
+    snprintf(t, TOPIC_MAX, "%s%s", s_base, leaf);
+    return t;
+}
+
+/* -1 when offline (nothing is queued). */
+static int pub(const char *leaf, const char *data, size_t len, bool retain) {
+    char t[TOPIC_MAX];
+    return session_connected() ? esp_mqtt_client_publish(s_client, topic(t, leaf), data, (int)len, 0, retain) : -1;
+}
+
+/*
+ * wait 0 from the MQTT task: esp-mqtt holds its API lock while it dispatches
+ * events, and another holder of s_status_lock may be waiting for that lock in
+ * esp_mqtt_client_publish, so blocking here would deadlock. That holder
+ * publishes the status once the event returns, so skipping loses nothing.
+ */
+static void publish_status(TickType_t wait) {
+    if (xSemaphoreTake(s_status_lock, wait) != pdTRUE) return;
     int len = s_cfg->build_status ? s_cfg->build_status(s_status, sizeof(s_status)) : -1;
     if (len > 0) {
         /* QoS 0: esp-mqtt only allocates (outbox) for QoS > 0. Retained, and
          * republished periodically, so a lost message is harmless. */
-        esp_mqtt_client_publish(client, s_topic_status, s_status, len, 0, 1);
+        pub("status", s_status, (size_t)len, true);
     }
     xSemaphoreGive(s_status_lock);
 }
 
-static bool topic_is(const esp_mqtt_event_handle_t ev, const char *t) {
-    size_t n = strlen(t);
-    return ev->topic_len == (int)n && memcmp(ev->topic, t, n) == 0;
+/* What a message is, from its topic: <base>cmd or <base>ota/data. */
+static int own_kind(const esp_mqtt_event_handle_t ev) {
+    if (ev->topic_len <= (int)s_base_len || memcmp(ev->topic, s_base, s_base_len)) return IN_NONE;
+    const char *leaf = ev->topic + s_base_len;
+    int         ll   = ev->topic_len - (int)s_base_len;
+    return ll == 3 && !memcmp(leaf, "cmd", 3) ? IN_CMD : ll == 8 && !memcmp(leaf, "ota/data", 8) ? IN_OTA : IN_NONE;
 }
 
 static void on_data(esp_mqtt_event_handle_t ev) {
     /* Large messages arrive in fragments; only the first carries the topic. */
     if (ev->current_data_offset == 0) {
-        s_in = topic_is(ev, s_topic_cmd) ? IN_CMD : topic_is(ev, s_topic_ota_data) ? IN_OTA : IN_NONE;
+        s_in = own_kind(ev);
         if (s_in == IN_NONE && peers_on_data(ev)) return;
     }
     size_t off = (size_t)ev->current_data_offset, len = (size_t)ev->data_len, total = (size_t)ev->total_data_len;
     if (s_in == IN_OTA) {
         jcl_ota_on_data(ev->data, len, off, total);
     } else if (s_in == IN_CMD) {
-        if (total > sizeof(s_cmd) - 1 || off + len > total) {
+        /* Straight into an RPC slot. Anything split is larger than a request. */
+        if (off != 0 || len != total || total > JCL_RPC_MAX_REQ) {
             return;
         }
-        memcpy(s_cmd + off, ev->data, len);
-        if (off + len == total && !jcl_rpc_submit_mqtt(s_cmd, total)) {
+        if (!jcl_rpc_submit_mqtt(ev->data, total)) {
             ESP_LOGW(TAG, "command dropped (busy)");
         }
     }
@@ -87,17 +104,19 @@ static void on_data(esp_mqtt_event_handle_t ev) {
 static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
     esp_mqtt_event_handle_t ev = data;
     switch ((esp_mqtt_event_id_t)id) {
-    case MQTT_EVENT_CONNECTED:
+    case MQTT_EVENT_CONNECTED: {
         ESP_LOGI(TAG, "connected");
         jcl_status_set(JCL_ST_SERVER);
-        esp_mqtt_client_subscribe(ev->client, s_topic_cmd, 0);
-        esp_mqtt_client_subscribe(ev->client, s_topic_ota_data, 0);
+        char t[TOPIC_MAX];
+        esp_mqtt_client_subscribe(ev->client, topic(t, "cmd"), 0);
+        esp_mqtt_client_subscribe(ev->client, topic(t, "ota/data"), 0);
         peers_on_connect(ev->client);
         if (s_cfg->on_connect) s_cfg->on_connect();
-        publish_status(ev->client);
+        publish_status(0);
         s_settings_dirty = true;
         jcl_ota_on_healthy(); /* a freshly updated image has proven itself */
         break;
+    }
     case MQTT_EVENT_DISCONNECTED:
         if (jcl_status_has(JCL_ST_SERVER)) {
             ESP_LOGW(TAG, "disconnected");
@@ -129,7 +148,7 @@ void        jcl_mqtt_session_tick(void) {
     jcl_settings_to_json(&w);
     jw_obj_end(&w);
     if (!jw_failed(&w)) {
-        esp_mqtt_client_publish(s_client, s_topic_settings, s_settings_buf, (int)w.len, 0, 1);
+        pub("settings", s_settings_buf, w.len, true);
     }
 }
 
@@ -144,17 +163,11 @@ void jcl_mqtt_session_init(const jcl_mqtt_session_cfg_t *cfg) {
         return;
     }
     const char *sys = cfg->system[0] ? cfg->system : "unadopted";
-    snprintf(s_root, sizeof(s_root), "%s/%s/node/", cfg->prefix, sys);
-    snprintf(s_base, sizeof(s_base), "%s%s/", s_root, cfg->id);
-#define TOPIC(buf, leaf) snprintf(buf, sizeof(buf), "%s" leaf, s_base)
-    TOPIC(s_topic_status, "status");
-    TOPIC(s_topic_cmd, "cmd");
-    TOPIC(s_topic_rsp, "rsp");
-    TOPIC(s_topic_ota, "ota");
-    TOPIC(s_topic_ota_req, "ota/req");
-    TOPIC(s_topic_ota_data, "ota/data");
-    TOPIC(s_topic_settings, "settings");
-#undef TOPIC
+    snprintf(s_base, TOPIC_MAX - 32, "%s/%s/node/", cfg->prefix, sys);
+    s_root_len = strlen(s_base);
+    snprintf(s_base + s_root_len, sizeof(s_base) - s_root_len, "%s/", cfg->id);
+    s_base_len = strlen(s_base);
+    char                     lwt_topic[TOPIC_MAX]; /* esp-mqtt keeps a copy */
 
     esp_mqtt_client_config_t mc = {
         .broker.address.uri                  = cfg->uri,
@@ -163,14 +176,14 @@ void jcl_mqtt_session_init(const jcl_mqtt_session_cfg_t *cfg) {
         .credentials.client_id               = cfg->id,
         .session.last_will =
             {
-                                .topic  = s_topic_status,
+                                .topic  = topic(lwt_topic, "status"),
                                 .msg    = LWT,
                                 .qos    = 1,
                                 .retain = 1,
                                 },
         .session.keepalive            = 15,
         .network.reconnect_timeout_ms = 5000,
-        .buffer.size                  = 4 + JCL_OTA_CHUNK + 256, /* inbound: commands and OTA chunks in one piece */
+        .buffer.size                  = IN_BUF_SIZE,
         .buffer.out_size              = 1024, /* larger publishes are streamed through it */
     };
     /* One-time allocations inside esp-mqtt happen here, at boot. */
@@ -187,36 +200,30 @@ bool                     jcl_mqtt_session_connected(void) { return jcl_status_ha
 
 esp_mqtt_client_handle_t session_client(void) { return s_client; }
 bool                     session_connected(void) { return s_client && jcl_status_has(JCL_ST_SERVER); }
-const char              *session_root(void) { return s_root; }
-const char              *session_self(void) { return s_cfg->id; }
+const char              *session_root(size_t *len) {
+    *len = s_root_len;
+    return s_base;
+}
+void session_topic(char *t, const char *id, const char *leaf) {
+    snprintf(t, TOPIC_MAX, "%.*s%s/%s", (int)s_root_len, s_base, id, leaf);
+}
+const char *session_self(void) { return s_cfg->id; }
 
-bool                     jcl_mqtt_session_publish(const char *leaf, const char *data, size_t len, bool retain) {
-    if (!s_client || !jcl_status_has(JCL_ST_SERVER)) {
-        return false;
-    }
-    char topic[TOPIC_MAX];
-    snprintf(topic, sizeof(topic), "%s%s", s_base, leaf);
-    return esp_mqtt_client_publish(s_client, topic, data, (int)len, 0, retain) >= 0;
+bool        jcl_mqtt_session_publish(const char *leaf, const char *data, size_t len, bool retain) {
+    return pub(leaf, data, len, retain) >= 0;
 }
 
 void jcl_mqtt_session_publish_status(void) {
     if (s_client && jcl_status_has(JCL_ST_SERVER)) {
-        publish_status(s_client);
+        publish_status(portMAX_DELAY);
     }
 }
 
-void jcl_mqtt_session_send_rpc(const char *json, size_t len) {
-    if (s_client && jcl_status_has(JCL_ST_SERVER)) {
-        esp_mqtt_client_publish(s_client, s_topic_rsp, json, (int)len, 0, 0);
-    }
-}
+void        jcl_mqtt_session_send_rpc(const char *json, size_t len) { pub("rsp", json, len, false); }
 
 static bool ota_ready(void) { return jcl_status_has(JCL_ST_SERVER); }
 
 static void ota_progress(const char *state, int pct, const char *msg) {
-    if (!s_client || !jcl_status_has(JCL_ST_SERVER)) {
-        return;
-    }
     jw_t w;
     jw_init(&w, s_ota_buf, sizeof(s_ota_buf));
     jw_obj(&w);
@@ -225,21 +232,18 @@ static void ota_progress(const char *state, int pct, const char *msg) {
     if (msg) jw_kstr(&w, "msg", msg);
     jw_obj_end(&w);
     if (!jw_failed(&w)) {
-        esp_mqtt_client_publish(s_client, s_topic_ota, s_ota_buf, (int)w.len, 0, 0);
+        pub("ota", s_ota_buf, w.len, false);
     }
 }
 
 static void ota_request(size_t off, size_t len) {
-    if (!s_client || !jcl_status_has(JCL_ST_SERVER)) {
-        return;
-    }
     jw_t w;
-    jw_init(&w, s_req_buf, sizeof(s_req_buf));
+    jw_init(&w, s_ota_buf, 64);
     jw_obj(&w);
     jw_kint(&w, "off", (int64_t)off);
     jw_kint(&w, "len", (int64_t)len);
     jw_obj_end(&w);
-    esp_mqtt_client_publish(s_client, s_topic_ota_req, s_req_buf, (int)w.len, 0, 0);
+    pub("ota/req", s_ota_buf, w.len, false);
 }
 
 static const jcl_ota_transport_t k_ota = {.ready = ota_ready, .request = ota_request, .progress = ota_progress};

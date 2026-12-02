@@ -48,7 +48,7 @@ static void init_once(void) { peers_init(); }
 
 static void subscribe_status(esp_mqtt_client_handle_t c, bool on) {
     char t[TOPIC_MAX];
-    snprintf(t, sizeof(t), "%s+/status", session_root());
+    session_topic(t, "+", "status");
     if (on) esp_mqtt_client_subscribe(c, t, 0);
     else esp_mqtt_client_unsubscribe(c, t);
 }
@@ -142,9 +142,9 @@ static void on_status(const char *id, const char *js, size_t len) {
 /* ---- calls ----------------------------------------------------------- */
 
 static volatile jcl_peer_state_t s_state;
-static char                      s_rsp[RSP_MAX + 1]; /* request while sending, then the answer */
-static char                      s_env[JCL_RPC_MAX_REQ];
-static size_t                    s_rsp_off, s_rsp_len;
+/* The request, then its envelope (end-aligned), then the answer. */
+static char                      s_rsp[JCL_RPC_MAX_REQ];
+static size_t                    s_rsp_len;
 static char                      s_sub[13]; /* peer whose rsp topic we're subscribed to */
 static char                      s_call_peer[13];
 static int32_t                   s_call_id;
@@ -160,15 +160,50 @@ static bool                      epoch_ms(uint64_t *ms) {
 
 static void subscribe_rsp(esp_mqtt_client_handle_t c, const char *id, bool on) {
     char t[TOPIC_MAX];
-    snprintf(t, sizeof(t), "%s%s/rsp", session_root(), id);
+    session_topic(t, id, "rsp");
     if (on) esp_mqtt_client_subscribe(c, t, 0);
     else esp_mqtt_client_unsubscribe(c, t);
 }
 
 static void fail(const char *msg) {
-    s_rsp_off = 0;
     s_rsp_len = (size_t)snprintf(s_rsp, sizeof(s_rsp), "%s", msg);
     s_state   = JCL_PEER_ERROR;
+}
+
+/*
+ * {"msg":"<msg>","mac":"<hex>"} at the end of s_rsp, written back to front
+ * over msg (s_rsp[0..len)). Every write stays above the bytes not read yet,
+ * and one byte stays free, as jcl-json keeps for its terminator. Escapes and
+ * hex come from jcl-json. Returns the start, or NULL if it doesn't fit.
+ */
+#define ENV_HEAD "{\"msg\":\""
+#define ENV_MID  "\",\"mac\":"
+static const char *envelope(size_t len, const uint8_t mac[32], size_t *out_len) {
+    char *end = s_rsp + sizeof(s_rsp), *p = end - (sizeof(ENV_MID) - 1 + 66 + 1);
+    jw_t  w;
+    memcpy(p, ENV_MID, sizeof(ENV_MID) - 1);
+    jw_init(&w, p + sizeof(ENV_MID) - 1, 66 + 1);
+    jw_hex(&w, mac, 32); /* "<hex>", its terminator where the } goes */
+    end[-1] = '}';
+    for (size_t i = len; i-- > 0;) {
+        char c = s_rsp[i];
+        if ((unsigned char)c >= 0x20 && c != '"' && c != '\\') {
+            if ((size_t)(p - s_rsp) < i + 1 + sizeof(ENV_HEAD)) return NULL;
+            *--p = c;
+            continue;
+        }
+        char one[2] = {c, 0}, q[9];
+        jw_init(&w, q, sizeof(q));
+        jw_str(&w, one); /* "\"" .. "\u001f" */
+        size_t k = w.len - 2u;
+        if ((size_t)(p - s_rsp) < i + k + sizeof(ENV_HEAD)) return NULL;
+        p -= k;
+        memcpy(p, q + 1, k);
+    }
+    p -= sizeof(ENV_HEAD) - 1;
+    memcpy(p, ENV_HEAD, sizeof(ENV_HEAD) - 1);
+    *out_len = (size_t)(end - p);
+    return p;
 }
 
 const char *jcl_peer_start(const char *id, const char *method, jcl_peer_params_fn params, void *ctx, int wait_ms) {
@@ -184,7 +219,7 @@ const char *jcl_peer_start(const char *id, const char *method, jcl_peer_params_f
     s_call_id = (s_call_id + 1) & 0x3fffffff;
     if (s_call_id < 0x10000000) s_call_id = 0x10000000 | (int32_t)(now & 0xfffffff); /* apart from the app's ids */
     jw_t w;
-    jw_init(&w, s_rsp, sizeof(s_rsp));
+    jw_init(&w, s_rsp, RSP_MAX + 1);
     jw_obj(&w);
     jw_kint(&w, "id", s_call_id);
     jw_kstr(&w, "m", method);
@@ -196,20 +231,13 @@ const char *jcl_peer_start(const char *id, const char *method, jcl_peer_params_f
     }
     jw_kint(&w, "ts", (int64_t)s_last_ts);
     jw_obj_end(&w);
-    uint8_t mac[32];
-    jw_t    e;
-    jw_init(&e, s_env, sizeof(s_env));
+    uint8_t     mac[32];
+    const char *env = NULL;
+    size_t      env_len;
     const char *err = jw_failed(&w)                      ? "Too much to send at once"
                       : !jcl_rpc_sign(s_rsp, w.len, mac) ? "Not adopted"
                                                          : NULL;
-    if (!err) {
-        jw_obj(&e);
-        jw_kstr(&e, "msg", s_rsp);
-        jw_key(&e, "mac");
-        jw_hex(&e, mac, sizeof(mac));
-        jw_obj_end(&e);
-        if (jw_failed(&e)) err = "Too much to send at once";
-    }
+    if (!err && !(env = envelope(w.len, mac, &env_len))) err = "Too much to send at once";
     if (err) {
         xSemaphoreGive(s_line);
         return err;
@@ -225,8 +253,8 @@ const char *jcl_peer_start(const char *id, const char *method, jcl_peer_params_f
     s_last_call = now_ms();
     s_state     = JCL_PEER_WAIT;
     char t[TOPIC_MAX];
-    snprintf(t, sizeof(t), "%s%s/cmd", session_root(), id);
-    if (esp_mqtt_client_publish(c, t, s_env, (int)e.len, 0, 0) < 0) fail("Not sent");
+    session_topic(t, id, "cmd");
+    if (esp_mqtt_client_publish(c, t, env, (int)env_len, 0, 0) < 0) fail("Not sent");
     return NULL;
 }
 
@@ -240,7 +268,7 @@ jcl_peer_state_t jcl_peer_poll(const char **rsp, size_t *len) {
     jcl_peer_state_t st = s_state;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (st == JCL_PEER_DONE || st == JCL_PEER_ERROR) {
-        *rsp = s_rsp + s_rsp_off;
+        *rsp = s_rsp;
         *len = s_rsp_len;
     }
     return st;
@@ -268,7 +296,6 @@ static void on_rsp(const char *js, size_t len) {
     if (!memcmp(js, "\"r\":", 4) && len - 4 - 1 <= RSP_MAX) {
         memcpy(s_rsp, js + 4, len - 5); /* drop the closing } of the envelope */
         s_rsp[len - 5] = 0;
-        s_rsp_off      = 0;
         s_rsp_len      = len - 5;
         __atomic_thread_fence(__ATOMIC_RELEASE);
         s_state = JCL_PEER_DONE;
@@ -291,8 +318,8 @@ void peers_on_connect(esp_mqtt_client_handle_t c) {
 }
 
 bool peers_on_data(esp_mqtt_event_handle_t ev) {
-    const char *root = session_root();
-    size_t      rl   = strlen(root);
+    size_t      rl;
+    const char *root = session_root(&rl);
     /* <root><12 hex>/status or /rsp, whole messages only (ours are far below the buffer size) */
     if (ev->topic_len < (int)rl + 13 || memcmp(ev->topic, root, rl) || ev->topic[rl + 12] != '/') return false;
     const char *leaf = ev->topic + rl + 13;

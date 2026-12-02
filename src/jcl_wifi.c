@@ -28,7 +28,6 @@ static SemaphoreHandle_t     s_lock;
 static StaticSemaphore_t     s_lock_buf;
 static volatile bool         s_hold; /* suppress auto-reconnect during a scan */
 static uint32_t              s_backoff_ms = BACKOFF_MIN_MS;
-static wifi_ap_record_t      s_scan_recs[SCAN_MAX];
 static const jcl_wifi_cfg_t *s_cfg;
 
 static bool                  have_ssid(void) { return s_cfg->ssid[0] != '\0'; }
@@ -170,11 +169,10 @@ int jcl_wifi_scan(jcl_wifi_ap_t *out, int max) {
     int                n   = 0;
     esp_err_t          err = esp_wifi_scan_start(&sc, true);
     if (err == ESP_OK) {
-        /* Copies up to SCAN_MAX records and frees the driver's list. */
-        uint16_t count = SCAN_MAX;
-        esp_wifi_scan_get_ap_records(&count, s_scan_recs);
-        for (int i = 0; i < count && n < max; i++) {
-            const char *ssid = (const char *)s_scan_recs[i].ssid;
+        /* The first SCAN_MAX records, one at a time, then free the rest. */
+        wifi_ap_record_t rec;
+        for (int i = 0; i < SCAN_MAX && n < max && esp_wifi_scan_get_ap_record(&rec) == ESP_OK; i++) {
+            const char *ssid = (const char *)rec.ssid;
             if (!ssid[0]) {
                 continue;
             }
@@ -191,11 +189,12 @@ int jcl_wifi_scan(jcl_wifi_ap_t *out, int max) {
             }
             strncpy(out[n].ssid, ssid, sizeof(out[n].ssid) - 1);
             out[n].ssid[sizeof(out[n].ssid) - 1] = '\0';
-            out[n].rssi                          = s_scan_recs[i].rssi;
-            out[n].channel                       = s_scan_recs[i].primary;
-            out[n].auth                          = s_scan_recs[i].authmode;
+            out[n].rssi                          = rec.rssi;
+            out[n].channel                       = rec.primary;
+            out[n].auth                          = rec.authmode;
             n++;
         }
+        esp_wifi_clear_ap_list();
     } else {
         ESP_LOGW(TAG, "scan failed: %s", esp_err_to_name(err));
         n = -1;
