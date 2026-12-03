@@ -15,13 +15,21 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#if defined(__has_include)
+#if __has_include("jcl_config.h") /* the project's overrides */
+#include "jcl_config.h"
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 struct jw;
 
-#define JCL_PEERS_MAX 16
+#ifndef JCL_PEERS_MAX
+#define JCL_PEERS_MAX 16 /* jcl_config.h may override */
+#endif
 
 typedef struct {
     char id[13]; /* jcl_device_id() of the peer */
